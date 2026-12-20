@@ -1,0 +1,221 @@
+#!/usr/bin/python3 -I
+"""FortiGate IPsec (IKEv2) with SAML through the native macOS IKEv2 client. Called by vpn-connect.
+
+  forti-ipsec profile <id> <label> <host[:saml-port]> <local-id> <cert>
+      Writes the macOS VPN profile (install it once): IKEv2, PSK from Keychain
+      (account = local-id, service = host), Local ID, EAP name = this Mac's UID for <id>.
+  forti-ipsec login <id> <host[:saml-port]> <cert>
+      SAML login in the browser like FortiClient: POST https://host:1001/saml_login with
+      the UID, the FortiGate redirects to http://127.0.0.1:8020/?tokenid=..&username=..
+      The one-time token goes to the root helper, which stores it as the profile's EAP
+      password in the System keychain.
+
+<cert> is the SHA-256 of the certificate on the SAML port, or "-" for the system CAs.
+Never prints the PSK or the token. Stdlib only.
+"""
+import hashlib
+import http.client
+import json
+import os
+import plistlib
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import uuid
+from urllib.parse import parse_qs, urlsplit
+
+HELPER = "/usr/local/libexec/swiftbar-vpn/helper"
+SAML_PORT = 1001
+REDIRECT_PORT = 8020
+LOGIN_TIMEOUT = 300
+USER_AGENT = "FortiSSLVPN (Linux; SV1 [SV{v=02.01; f=05;}])"
+
+
+def die(msg, rc=1):
+    print("forti-ipsec: " + msg, file=sys.stderr, flush=True)
+    sys.exit(rc)
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def split_host(spec):
+    host, _, port = spec.partition(":")
+    return host, int(port) if port else SAML_PORT
+
+
+def device_uid(profile_id):
+    """Stable per Mac and profile, like FortiClient's device UID; not a secret (the token is)."""
+    out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                         capture_output=True, text=True).stdout
+    m = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+    if not m:
+        die("cannot read IOPlatformUUID")
+    return hashlib.sha256(("swiftbar-vpn|%s|%s" % (m.group(1), profile_id)).encode()).hexdigest()[:32].upper()
+
+
+def https(host, port, cert):
+    if cert == "-":
+        return http.client.HTTPSConnection(host, port, context=ssl.create_default_context(), timeout=15)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE   # self-signed (factory) cert: pinned by SHA-256 below
+    conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=15)
+    conn.connect()
+    digest = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+    if digest != cert.lower():
+        die("certificate on %s:%d does not match vpn.conf (SHA-256 %s)" % (host, port, digest))
+    return conn
+
+
+def saml_url(host, port, cert, uid):
+    conn = https(host, port, cert)
+    body = json.dumps({"type": "rawData", "bytes": "UID=%s&REDIRECT_PORT=%d" % (uid, REDIRECT_PORT)})
+    conn.request("POST", "/saml_login?", body=body,
+                 headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+    resp = conn.getresponse()
+    text = resp.read().decode("utf-8", "replace")
+    if 300 <= resp.status < 400 and resp.getheader("Location"):
+        return resp.getheader("Location")
+    m = re.search(r"https://[^\"'\s<\\]+", text.replace("\\/", "/"))
+    if not m:
+        die("gateway returned no SAML URL (%d %s)" % (resp.status, resp.reason))
+    return m.group(0)
+
+
+def wait_for_token(listener):
+    listener.settimeout(LOGIN_TIMEOUT)
+    for _ in range(20):
+        try:
+            sock, _ = listener.accept()
+        except socket.timeout:
+            die("no browser sign-in within %d s" % LOGIN_TIMEOUT, 3)
+        with sock:
+            sock.settimeout(10)
+            try:
+                req = sock.recv(8192).decode("latin-1")
+            except socket.timeout:
+                continue
+            parts = req.split("\r\n", 1)[0].split(" ")
+            q = parse_qs(urlsplit(parts[1]).query) if len(parts) > 1 else {}
+            token, user = q.get("tokenid", [""])[0], q.get("username", [""])[0]
+            ok = bool(token and user)
+            page = "VPN sign-in done - you can close this tab." if ok else "Waiting for the VPN sign-in."
+            sock.sendall(("HTTP/1.1 %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                          "Content-Length: %d\r\nConnection: close\r\n\r\n%s"
+                          % ("200 OK" if ok else "400 Bad Request", len(page), page)).encode())
+            if ok:
+                return user, token
+    die("too many unexpected requests on 127.0.0.1:%d" % REDIRECT_PORT)
+
+
+def login(profile_id, host_spec, cert):
+    host, port = split_host(host_spec)
+    uid = device_uid(profile_id)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        listener.bind(("127.0.0.1", REDIRECT_PORT))
+    except OSError as e:
+        die("cannot listen on 127.0.0.1:%d (%s)" % (REDIRECT_PORT, e))
+    listener.listen(5)
+    log("Requesting the SAML login from https://%s:%d/saml_login" % (host, port))
+    url = saml_url(host, port, cert, uid)
+    log("Opening the browser for the sign-in")
+    subprocess.run(["/usr/bin/open", url])
+    user, token = wait_for_token(listener)
+    listener.close()
+    log("SAML login done for %s" % user)
+    r = subprocess.run(["/usr/bin/sudo", "-n", HELPER, "ipsec-token"],
+                       input="%s\n%s\n" % (uid, token), capture_output=True, text=True)
+    del token
+    if r.returncode == 3:
+        die("VPN profile for '%s' is not installed - run: vpn-connect profile %s" % (profile_id, profile_id), 8)
+    if r.returncode != 0:
+        die("root helper could not store the token: %s" % (r.stderr.strip() or r.returncode))
+    log("Token stored for the VPN profile")
+
+
+def profile(profile_id, label, host_spec, local_id, cert):
+    host, _ = split_host(host_spec)
+    try:
+        psk = subprocess.run(["/usr/bin/security", "find-generic-password", "-a", local_id, "-s", host, "-w"],
+                             check=True, capture_output=True, text=True).stdout.rstrip("\n")
+    except subprocess.CalledProcessError:
+        die("no PSK in Keychain - run: security add-generic-password -U -a %s -s %s -w" % (local_id, host))
+    sa = {"EncryptionAlgorithm": "AES-256", "IntegrityAlgorithm": "SHA2-256", "DiffieHellmanGroup": 14}
+    name = vpn_name(label, profile_id)
+    vpn = {
+        "PayloadType": "com.apple.vpn.managed",
+        "PayloadVersion": 1,
+        "PayloadIdentifier": "local.swiftbar-vpn.%s.vpn" % profile_id,
+        "PayloadUUID": str(uuid.uuid4()).upper(),
+        "PayloadDisplayName": name,
+        "UserDefinedName": name,
+        "VPNType": "IKEv2",
+        "IKEv2": {
+            "RemoteAddress": host,
+            "RemoteIdentifier": host,
+            "LocalIdentifier": local_id,
+            "AuthenticationMethod": "SharedSecret",
+            "SharedSecret": psk,
+            "ExtendedAuthEnabled": 1,                 # EAP-MSCHAPv2 after the PSK
+            "AuthName": device_uid(profile_id),       # the FortiGate finds the SAML session by it
+            "AuthPassword": secrets.token_hex(16),    # placeholder, replaced by every login
+            "IKESecurityAssociationParameters": dict(sa, LifeTimeInMinutes=1440),
+            "ChildSecurityAssociationParameters": dict(sa, LifeTimeInMinutes=480),
+            "EnablePFS": 1,
+            "DeadPeerDetectionRate": "Medium",
+            "DisableMOBIKE": 1,
+            "DisableRedirect": 1,
+        },
+        "IPv4": {"OverridePrimary": 1},               # full tunnel
+    }
+    doc = {
+        "PayloadType": "Configuration",
+        "PayloadVersion": 1,
+        "PayloadIdentifier": "local.swiftbar-vpn.%s" % profile_id,
+        "PayloadUUID": str(uuid.uuid4()).upper(),
+        "PayloadDisplayName": name,
+        "PayloadScope": "System",                     # VPN payloads only work in a device profile
+        "PayloadContent": [vpn],
+    }
+    tmp = tempfile.mkdtemp(prefix="swiftbar-vpn-")
+    path = os.path.join(tmp, "%s.mobileconfig" % profile_id)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        plistlib.dump(doc, f)
+    del psk
+    subprocess.run(["/usr/bin/open", path])
+    print("Install \"%s\" in System Settings > General > Device Management." % name)
+    print("Then create two Shortcuts with the action \"Set VPN\" on \"%s\":" % name)
+    print("  \"vpn %s on\" (Connect) and \"vpn %s off\" (Disconnect)" % (profile_id, profile_id))
+    try:
+        input("Press Enter once the profile is installed (the file holds the PSK and is deleted) ... ")
+    finally:
+        os.remove(path)
+        os.rmdir(tmp)
+
+
+def vpn_name(label, profile_id):
+    return "%s IPsec (%s)" % (label, profile_id)
+
+
+def main():
+    a = sys.argv[1:]
+    if len(a) == 6 and a[0] == "profile":
+        profile(*a[1:])
+    elif len(a) == 4 and a[0] == "login":
+        login(*a[1:])
+    else:
+        die("usage: forti-ipsec profile <id> <label> <host[:port]> <local-id> <cert> | "
+            "login <id> <host[:port]> <cert>", 2)
+
+
+if __name__ == "__main__":
+    main()

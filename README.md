@@ -4,7 +4,7 @@
 [![SwiftBar](https://img.shields.io/badge/SwiftBar-plugin-blue)](https://github.com/swiftbar/SwiftBar)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-All your VPNs behind one macOS menu bar icon. Cisco AnyConnect and FortiGate SSL VPN, with Duo push or SMS as the second factor, one click away in [SwiftBar](https://github.com/swiftbar/SwiftBar).
+All your VPNs behind one macOS menu bar icon. Cisco AnyConnect, FortiGate SSL VPN and FortiGate IPsec (IKEv2) with SAML, with Duo push or SMS as the second factor, one click away in [SwiftBar](https://github.com/swiftbar/SwiftBar).
 
 <p align="center">
   <img src="docs/menu.webp" alt="SwiftBar menu with all VPNs, connected to Work via AnyConnect with Duo" width="476">
@@ -26,6 +26,7 @@ This is a starting point, not a product: the generic version of the setup I use 
 - [SwiftBar](https://github.com/swiftbar/SwiftBar)
 - Cisco Secure Client 5.x for `anyconnect` profiles, from your VPN portal
 - [openfortivpn](https://github.com/adrienverge/openfortivpn) for `forticlient` profiles, the FortiClient app isn't used
+- `/usr/bin/python3` (Command Line Tools) for `fortiipsec` profiles, which use the built-in macOS IKEv2 client
 
 ## Quick start
 
@@ -57,21 +58,29 @@ To see the menu without any VPN, or to take screenshots, add a demo icon with fa
 One VPN per line in `vpn.conf`, `-` where a column doesn't apply:
 
 ```text
-# id        type         label  host                  group      user  2fa
-work        anyconnect   Work   vpn.example.com       Employees  jdoe  duo
-uni         anyconnect   Uni    ra.example.edu        External   jdoe  sms
-work-forti  forticlient  Work   fw.example.com:10443  -          -     duo
+# id        type         label  host                  group      user   2fa  cert
+work        anyconnect   Work   vpn.example.com       Employees  jdoe   duo
+uni         anyconnect   Uni    ra.example.edu        External   jdoe   sms
+work-forti  forticlient  Work   fw.example.com:10443  -          -      duo
+work-ipsec  fortiipsec   Work   fw.example.com        -          ADMIN  duo  -
 ```
 
 | Column | Meaning |
 | --- | --- |
 | `id` | Argument for `vpn-connect`, unique across clients. |
-| `type` | `anyconnect` or `forticlient`, also the section in the menu. |
+| `type` | `anyconnect`, `forticlient` or `fortiipsec`, also the section in the menu. |
 | `label` | Name shown in the menu. |
-| `host` | Gateway. FortiClient needs `host:port`. |
+| `host` | Gateway. FortiClient needs `host:port`; FortiGate IPsec takes the SAML port as `:port` when it isn't 1001. |
 | `group` | AnyConnect group. |
-| `user` | AnyConnect username and Keychain account. |
+| `user` | AnyConnect username, FortiGate IPsec Local ID. Also the Keychain account. |
 | `2fa` | `duo`, `sms` or `-`. |
+| `cert` | FortiGate IPsec only: SHA-256 of a self-signed certificate on the SAML port, `-` for public CAs. |
+
+### FortiGate IPsec
+
+FortiGate IPsec with SSO (what FortiClient calls IKEv2 + "Enable Single Sign On for VPN Tunnel") runs in the macOS IKEv2 client, so routes and DNS are set up by macOS. Each connect signs you in in the browser, the root helper stores the one-time token in the VPN profile, and a Shortcut starts the VPN.
+
+It needs a one-time setup per profile: the pre-shared key in Keychain, a VPN profile installed with `vpn-connect profile <id>` and two Shortcuts. The full walkthrough, how it works and troubleshooting are in [docs/fortigate-ipsec.md](docs/fortigate-ipsec.md).
 
 > [!IMPORTANT]
 > The root helper copies the host list at install time. Run `sudo helper/install-helper.sh` again after adding or changing a host.
@@ -83,11 +92,14 @@ openfortivpn and `/etc/hosts` need root, and SwiftBar can't type a sudo password
 `install-helper.sh` instead:
 
 - installs root-owned copies of openfortivpn and its OpenSSL libraries in `/usr/local/libexec/swiftbar-vpn/`
-- generates a root-owned `helper` that accepts only `forti-connect <host:port>`, `forti-stop` and `hosts-update`, for hosts from `vpn.conf`
+- generates a root-owned `helper` that accepts only `forti-connect <host:port>`, `forti-stop`, `hosts-update` and `ipsec-token`, for hosts from `vpn.conf`
+- `ipsec-token` only replaces the EAP password of an installed VPN profile, read from stdin, so the token never shows up in `ps`
 - runs openfortivpn with a clean environment, a root-owned config and the system CA bundle
 - writes `/etc/sudoers.d/swiftbar-vpn` with exactly those commands, validated by `visudo`
 
 AnyConnect passwords are read from Keychain inside `expect` right before they're sent, so they never sit in an environment variable.
+
+For FortiGate IPsec, the SAML redirect is received on `127.0.0.1:8020` only, a self-signed gateway certificate is pinned by its SHA-256, and the profile file with the pre-shared key is written `0600` and deleted once it's installed.
 
 > [!WARNING]
 > The helper is a snapshot. After `brew upgrade openfortivpn` or `openssl@4`, run the installer again.

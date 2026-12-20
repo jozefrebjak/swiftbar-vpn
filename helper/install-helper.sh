@@ -1,5 +1,6 @@
 #!/bin/zsh -f
-# Installs the root-owned swiftbar-vpn helper (FortiClient via openfortivpn, VPN servers in /etc/hosts).
+# Installs the root-owned swiftbar-vpn helper (FortiClient via openfortivpn, FortiGate IPsec login
+# tokens, VPN servers in /etc/hosts).
 # Hosts are taken from vpn.conf at install time and baked into the root-owned helper, so run it
 # again after changing hosts in vpn.conf or after "brew upgrade openfortivpn":
 #   sudo ./helper/install-helper.sh
@@ -31,12 +32,13 @@ if [[ ${1:-} == --uninstall ]]; then
 fi
 
 # hosts from vpn.conf (validated – they end up in a root-owned script and in sudoers)
-FORTI_HOSTS=() VPN_HOSTS=()
+FORTI_HOSTS=() VPN_HOSTS=() IPSEC=0
 while read -r id type label host rest; do
   [[ -z $id || $id == \#* ]] && continue
   [[ $host == [A-Za-z0-9.-]##(:[0-9]##)# ]] || { print "invalid host in vpn.conf: $host"; exit 1 }
   [[ $type == forticlient ]] && { [[ $host == *:* ]] || { print "forticlient host needs :port: $host"; exit 1 }; FORTI_HOSTS+=$host }
-  VPN_HOSTS+=${host%%:*}
+  [[ $type == fortiipsec ]] && IPSEC=1
+  [[ ${host%%:*} == [0-9.]## ]] || VPN_HOSTS+=${host%%:*}   # IP addresses need no /etc/hosts pin
 done < $CONF
 VPN_HOSTS=(${(u)VPN_HOSTS}) FORTI_HOSTS=(${(u)FORTI_HOSTS})
 
@@ -88,6 +90,7 @@ TMP=$(mktemp)
   done
   (( $#FORTI_HOSTS )) && print "$USER_NAME ALL=(root) NOPASSWD: $DIR/helper forti-stop"
   print "$USER_NAME ALL=(root) NOPASSWD: $DIR/helper hosts-update"
+  (( IPSEC )) && print "$USER_NAME ALL=(root) NOPASSWD: $DIR/helper ipsec-token"
 } > $TMP
 /usr/sbin/visudo -cf $TMP >/dev/null || { print "sudoers check failed"; rm -f $TMP; exit 1 }
 /usr/bin/install -o root -g wheel -m 440 $TMP $SUDOERS

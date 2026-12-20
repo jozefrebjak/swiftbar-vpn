@@ -27,7 +27,7 @@ while read -r id type label host group user auth rest; do
   [[ $type == anyconnect ]] && BYUSER[$user]=$id
 done < $CONF
 
-client() { case $1 in anyconnect) echo "AnyConnect";; forticlient) echo "FortiClient";; openvpn) echo "OpenVPN";; wireguard) echo "WireGuard";; *) echo $1;; esac }
+client() { case $1 in anyconnect) echo "AnyConnect";; forticlient) echo "FortiClient";; fortiipsec) echo "FortiGate IPsec";; openvpn) echo "OpenVPN";; wireguard) echo "WireGuard";; *) echo $1;; esac }
 twofa()  { case $1 in duo) echo "2FA Duo";; sms) echo "2FA SMS";; -|'') echo "no 2FA";; *) echo "2FA ${(U)1}";; esac }
 detail() { # $1=profile -> "Work · Employees · 2FA Duo" (group omitted when "-")
   local g=${GROUP[$1]:#-}
@@ -44,6 +44,10 @@ if pgrep -qf '^/usr/local/libexec/swiftbar-vpn/openfortivpn '; then
   FORTI_UP=1
   PPP_IP=$(ifconfig 2>/dev/null | awk '/^ppp[0-9]+:/ {p=1; next} /^[a-z]/ {p=0} p && $1 == "inet" {print $2; exit}')
 fi
+# FortiGate IPsec profiles run in the native macOS IKEv2 client: primary interface ipsecN
+IPSEC_IF=$(echo 'show State:/Network/Global/IPv4' | scutil | awk '$1 == "PrimaryInterface" && $3 ~ /^ipsec/ {print $3}')
+IPSEC_IP=""
+[[ -n $IPSEC_IF ]] && IPSEC_IP=$(ifconfig $IPSEC_IF 2>/dev/null | awk '$1 == "inet" {print $2; exit}')
 since() { # seconds since file mtime -> HH:MM:SS
   local s=$(( $(date +%s) - $(stat -f %m $1) ))
   printf '%02d:%02d:%02d' $((s/3600)) $((s%3600/60)) $((s%60))
@@ -55,10 +59,14 @@ if [[ ${TYPE[$CPROF]} == forticlient && -n $FORTI_UP && -n $PPP_IP ]]; then
   MODE=connected
   rm -f $DROPPED
   PROFILE=$CPROF HOST=$CHOST IP=$PPP_IP TIME=$(since $CURRENT)
+elif [[ ${TYPE[$CPROF]} == fortiipsec && -n $IPSEC_IP ]]; then
+  MODE=connected
+  rm -f $DROPPED
+  PROFILE=$CPROF HOST=$CHOST IP=$IPSEC_IP TIME=$(since $CURRENT)
 elif (( $#FRESH )); then
   MODE=connecting
   read PROFILE PHASE < $STATUS
-elif [[ ${TYPE[$CPROF]} == forticlient ]]; then   # tunnel gone without "Disconnect"
+elif [[ ${TYPE[$CPROF]} == (forticlient|fortiipsec) ]]; then   # tunnel gone without "Disconnect"
   MODE=dropped
   PROFILE=$CPROF HOST=$CHOST
 elif [[ $STATE == Connected ]]; then
