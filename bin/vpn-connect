@@ -22,12 +22,23 @@ notify()  { /usr/bin/open -g "swiftbar://notify?plugin=vpn&title=$(urlenc $1)&bo
 
 forti_running() { pgrep -qf "^${HELPER:h}/openfortivpn " }
 
-# --- profile from vpn.conf -> TYPE LABEL HOST GROUP VUSER AUTH
+# FortiGate IPsec runs in the native macOS IKEv2 client (a device profile), which scutil --nc
+# cannot start: Shortcuts "vpn <id> on|off" do it, the primary interface tells if it's up
+FORTI_IPSEC=${SELF:h}/forti-ipsec
+ipsec_up() { echo 'show State:/Network/Global/IPv4' | /usr/sbin/scutil | grep -q 'PrimaryInterface : ipsec' }
+ipsec_off() {
+  local id type rest
+  while read -r id type rest; do
+    [[ $type == fortiipsec ]] && /usr/bin/shortcuts run "vpn $id off" 2>/dev/null
+  done < $CONF
+}
+
+# --- profile from vpn.conf -> TYPE LABEL HOST GROUP VUSER AUTH CERT
 load_profile() {
-  local id type label host group user auth rest
-  while read -r id type label host group user auth rest; do
+  local id type label host group user auth cert rest
+  while read -r id type label host group user auth cert rest; do
     [[ $id == $1 ]] || continue
-    TYPE=$type LABEL=$label HOST=$host GROUP=$group VUSER=$user AUTH=$auth
+    TYPE=$type LABEL=$label HOST=$host GROUP=$group VUSER=$user AUTH=$auth CERT=${cert:--}
     return 0
   done < $CONF
   return 1
@@ -58,20 +69,26 @@ case $1 in
     pkill -f "$SELF _smscode" 2>/dev/null
     pkill -f "SMS code for" 2>/dev/null
     pkill -f "$VPN connect" 2>/dev/null
+    pkill -f "$FORTI_IPSEC login" 2>/dev/null
     forti_running && sudo -n $HELPER forti-stop
+    ipsec_up && ipsec_off
     $VPN disconnect
     refresh
     exit ;;
+  profile)
+    # FortiGate IPsec: write the macOS VPN profile (install it once)
+    load_profile "$2" && [[ $TYPE == fortiipsec ]] || { echo "usage: vpn-connect profile <fortiipsec profile>"; exit 1; }
+    exec $FORTI_IPSEC profile $2 $LABEL $HOST $VUSER $CERT ;;
   ''|-h|--help)
-    echo "usage: vpn-connect ${(j:|:)PROFILES}|off"; exit 1 ;;
+    echo "usage: vpn-connect ${(j:|:)PROFILES}|off|profile <id>"; exit 1 ;;
 esac
 load_profile $1 || { echo "unknown profile '$1' (${(j:, :)PROFILES})"; exit 1; }
-[[ $TYPE == (anyconnect|forticlient) ]] || {
+[[ $TYPE == (anyconnect|forticlient|fortiipsec) ]] || {
   notify "VPN $LABEL" "VPN client '$TYPE' is not supported yet"
   echo "VPN client '$TYPE' is not supported yet"; exit 1
 }
-[[ $TYPE == forticlient && ! -x $HELPER ]] && {
-  notify "VPN $LABEL" "FortiClient helper missing - see README (helper/install-helper.sh)"
+[[ $TYPE == (forticlient|fortiipsec) && ! -x $HELPER ]] && {
+  notify "VPN $LABEL" "Root helper missing - see README (helper/install-helper.sh)"
   echo "Root helper not installed - run: sudo ${SELF:h:h}/helper/install-helper.sh"; exit 1
 }
 
@@ -107,6 +124,9 @@ finish() {
        notify "VPN $LABEL failed" $msg ;;
     4) notify "VPN $LABEL failed" "No SMS code entered" ;;
     5) notify "VPN $LABEL failed" "Cannot read the password from Keychain" ;;
+    6) notify "VPN $LABEL failed" "IPsec tunnel did not come up - System Settings > VPN shows why" ;;
+    7) notify "VPN $LABEL failed" "Shortcut \"vpn $PROFILE on\" is missing - see README" ;;
+    8) notify "VPN $LABEL failed" "VPN profile not installed - run: vpn-connect profile $PROFILE" ;;
     *) notify "VPN $LABEL failed" "Connection failed - see Show last log" ;;
   esac
   rm -f $STATUS
@@ -117,7 +137,8 @@ PROFILE=$1
 
 # one VPN at a time
 forti_running && sudo -n $HELPER forti-stop && sleep 2
-[[ $TYPE == forticlient ]] && $VPN state 2>/dev/null | grep -q 'state: Connected' && $VPN disconnect >/dev/null 2>&1
+ipsec_up && ipsec_off && sleep 2
+[[ $TYPE == forti* ]] && $VPN state 2>/dev/null | grep -q 'state: Connected' && $VPN disconnect >/dev/null 2>&1
 
 # pin VPN server addresses in /etc/hosts (refreshed when DNS answers, kept when it does not)
 [[ -x $HELPER ]] && sudo -n $HELPER hosts-update >/dev/null 2>&1
@@ -145,6 +166,30 @@ if [[ $TYPE == forticlient ]]; then
   done
   sudo -n $HELPER forti-stop
   finish 3
+fi
+
+# FortiGate IPsec: SAML login (Microsoft + Duo) in the browser gives a one-time token, the root
+# helper stores it as the EAP password of the native VPN profile, a Shortcut starts the VPN
+if [[ $TYPE == fortiipsec ]]; then
+  /usr/bin/shortcuts list | grep -qx "vpn $PROFILE on" || finish 7
+  : > $LOG
+  print "$PROFILE browser" > $STATUS
+  refresh
+  notify "VPN $LABEL" "Sign in in the browser and approve Duo"
+  $FORTI_IPSEC login $PROFILE $HOST $CERT >> $LOG 2>&1 < /dev/null
+  rc=$?
+  [[ -f $STATUS ]] || exit 1   # cancelled
+  (( rc == 0 )) || finish $rc
+  print "$PROFILE connecting" > $STATUS
+  refresh
+  /usr/bin/shortcuts run "vpn $PROFILE on" >> $LOG 2>&1 || finish 7
+  for i in {1..30}; do
+    ipsec_up && finish 0
+    [[ -f $STATUS ]] || { ipsec_off; exit 1; }   # cancelled
+    sleep 1
+  done
+  ipsec_off
+  finish 6
 fi
 
 # the Secure Client window blocks the command line – force it closed

@@ -1,18 +1,24 @@
 # VPN profiles – copy to vpn.conf (git-ignored) and edit. Read by bin/vpn-connect,
 # swiftbar/vpn.10s.sh and helper/install-helper.sh. No secrets here:
-# passwords live in Keychain (account = user, service = host).
+# passwords and pre-shared keys live in Keychain (account = user, service = host).
 #
 # id:        what you pass to vpn-connect – unique across clients
 # type:      VPN client, the menu groups by it – anyconnect (Cisco Secure Client CLI),
-#            forticlient (openfortivpn + SAML login in the browser, needs the root helper);
+#            forticlient (openfortivpn + SAML login in the browser, needs the root helper),
+#            fortiipsec (FortiGate IPsec/IKEv2 + SAML in the native macOS client, needs the
+#            root helper, a VPN profile and two Shortcuts – see docs/fortigate-ipsec.md);
 #            anything else is shown in the menu but cannot connect yet
 # label:     name in the menu
-# host:      server; forticlient: host:port, must be allowed in the root helper
+# host:      server; forticlient: host:port, must be allowed in the root helper;
+#            fortiipsec: gateway, optionally :port of the SAML login (default 1001)
 # group:     AnyConnect group, "-" when the client has none
-# user:      AnyConnect username (also the Keychain account), "-" for forticlient
+# user:      AnyConnect username, fortiipsec Local ID – also the Keychain account; "-" for forticlient
 # 2fa:       duo (Duo push) | sms (SMS code, typed into a dialog) | "-" = none
+# cert:      fortiipsec only, optional: SHA-256 of the certificate on the SAML port when it's
+#            self-signed (FortiGate factory cert); "-" or empty = system CAs
 #
-# id        type         label   host                  group      user  2fa
-work        anyconnect   Work    vpn.example.com       Employees  jdoe  duo
-uni         anyconnect   Uni     ra.example.edu        External   jdoe  sms
-work-forti  forticlient  Work    fw.example.com:10443  -          -     duo
+# id        type         label   host                  group      user   2fa  cert
+work        anyconnect   Work    vpn.example.com       Employees  jdoe   duo
+uni         anyconnect   Uni     ra.example.edu        External   jdoe   sms
+work-forti  forticlient  Work    fw.example.com:10443  -          -      duo
+work-ipsec  fortiipsec   Work    fw.example.com        -          ADMIN  duo  -

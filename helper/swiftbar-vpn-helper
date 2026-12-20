@@ -7,6 +7,8 @@
 #   forti-stop                 stop openfortivpn
 #   hosts-update               refresh the swiftbar-vpn block in /etc/hosts (VPN servers reachable
 #                              without DNS); keeps the last known IP when DNS does not answer
+#   ipsec-token                FortiGate IPsec: stdin "<uid>\n<token>\n" -> EAP password of the
+#                              installed macOS VPN profile whose EAP name is <uid> (System keychain)
 DIR=/usr/local/libexec/swiftbar-vpn
 FORTI_HOSTS=(@FORTI_HOSTS@)   # host:port allowed for forti-connect
 VPN_HOSTS=(@VPN_HOSTS@)       # every VPN server name, pinned in /etc/hosts
@@ -49,6 +51,22 @@ case $1 in
     /usr/bin/killall -HUP mDNSResponder 2>/dev/null
     exit 0 ;;
 
+  ipsec-token)
+    # Only replaces the password of an existing EAP item: the worst a caller can do is break
+    # its own next IPsec login. The token comes via stdin, never as an argument.
+    (( $# == 1 )) || exit 2
+    typeset uid token svce out
+    IFS= read -r uid && IFS= read -r token || exit 2
+    [[ $uid =~ '^[0-9A-F]{32}$' && $token =~ '^[A-Za-z0-9._~%/+=-]+$' ]] && (( ${#token} >= 8 && ${#token} <= 512 )) ||
+      { print -u2 "bad input"; exit 2 }
+    KC=/Library/Keychains/System.keychain
+    svce=$(/usr/bin/security find-generic-password -a $uid -D "IPSec XAuth Password" $KC 2>/dev/null |
+      /usr/bin/sed -n 's/^ *"svce"<blob>="\(.*\)"$/\1/p')
+    [[ $svce =~ '^[0-9A-F-]{36}\.XAUTH$' ]] || { print -u2 "no VPN profile with this EAP name"; exit 3 }
+    out=$(print -r -- "add-generic-password -U -a \"$uid\" -s \"$svce\" -w \"$token\" $KC" | /usr/bin/security -i 2>&1)
+    [[ $out == *rror* ]] && { print -u2 "security: ${out//security> /}"; exit 1 }
+    exit 0 ;;
+
   *)
-    print -u2 "usage: helper forti-connect <host:port> | forti-stop | hosts-update"; exit 2 ;;
+    print -u2 "usage: helper forti-connect <host:port> | forti-stop | hosts-update | ipsec-token"; exit 2 ;;
 esac
